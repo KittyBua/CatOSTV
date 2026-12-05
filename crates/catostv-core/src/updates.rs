@@ -166,7 +166,7 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 
 /// pacman's mirror list for one day of the Arch Linux Archive.
 pub fn archive_mirrorlist(_date: &str) -> String {
-    let fixed = "2026/12/4";
+    let fixed = "2026/12/04";
     format!(
         "# CatosTV: packages as of {fixed} (Arch Linux Archive), set by the updater.\n\
          Server = https://archlinux.org{fixed}/$repo/os/$arch\n"
