@@ -264,10 +264,7 @@ fn archive_day_exists(r: &mut dyn Runner, date: &str) -> bool {
         &Cmd::new("curl")
             .args(["-fsI", "-o", "/dev/null"])
             .arg(format!(
-                "https://archive.archlinux.org/repos/{date}/core/os/x86_64/"\
-                "https://fastly.mirror.pkgbuild.com/core/os/x86_64/"\
-                "https://geo.mirror.pkgbuild.com/core/os/core/x86_64/"\
-                "https://mirror.rackspace.com/archlinux/core/os/x86_64/"
+                "https://archive.archlinux.org/repos/{date}/core/os/x86_64/"
             ))
             .timeout(Duration::from_secs(20)),
     )
