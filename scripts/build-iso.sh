@@ -44,6 +44,8 @@ cp -a /usr/share/archiso/configs/releng "$PROFILE"
 cat > "$PROFILE/pacman.conf.mirrorlist" <<'MIRRORS'
 Server = https://fastly.mirror.pkgbuild.com/$repo/os/$arch
 Server = https://fastly.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
 MIRRORS
 
 # In die pacman.conf des Build-Profils einbinden (falls releng auf /etc/pacman.d/mirrorlist zeigt)
