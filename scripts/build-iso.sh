@@ -40,6 +40,18 @@ sudo rm -rf "$WORK"
 mkdir -p "$ROOT/build" "$OUT"
 cp -a /usr/share/archiso/configs/releng "$PROFILE"
 
+# Fastly Mirror für den ISO-Build (mkarchiso) und als Fallback im Live-System setzen
+cat > "$PROFILE/pacman.conf.mirrorlist" <<'MIRRORS'
+Server = https://pkgbuild.com
+Server = https://pkgbuild.com
+MIRRORS
+
+# In die pacman.conf des Build-Profils einbinden (falls releng auf /etc/pacman.d/mirrorlist zeigt)
+sed -i "s|Include = /etc/pacman.d/mirrorlist|Include = $PROFILE/pacman.conf.mirrorlist|g" "$PROFILE/pacman.conf"
+
+# Auch direkt in das Live-System (airootfs) kopieren
+install -Dm644 "$PROFILE/pacman.conf.mirrorlist" "$PROFILE/airootfs/etc/pacman.d/mirrorlist"
+
 # pacman ≥ 7 sandboxes downloads with Landlock + the 'alpm' user. Inside
 # containers (e.g. a Proxmox LXC build box) that fails with "Landlock is not
 # supported by the kernel". If the build host had to disable the sandbox, do
