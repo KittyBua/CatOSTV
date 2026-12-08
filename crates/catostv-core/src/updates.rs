@@ -168,9 +168,9 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 pub fn archive_mirrorlist(date: &str) -> String {
     format!(
         "# CatosTV: packages as of {date} (Arch Linux Archive), set by the updater.\n\
-         Server = https://fastly.mirror.pkgbuild.com/$repo/os/$arch\
-         Server = https://archive.archlinux.org/repos/{date}/$repo/os/$arch\
-         Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\
+         Server = https://fastly.mirror.pkgbuild.com/$repo/os/$arch\n
+         Server = https://archive.archlinux.org/repos/{date}/$repo/os/$arch\n
+         Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n
          Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch"
     )
 }
@@ -418,9 +418,9 @@ mod tests {
         assert_eq!(parse_state("weird"), None);
         assert!(
             archive_mirrorlist("2026/10/15")
-                .contains("Server = https://archive.archlinux.org/repos/2026/10/15/$repo/os/$arch\
-                           Server = https://fastly.mirror.pkgbuild.com/$repo/os/$arch\
-                           Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\
+                .contains("Server = https://fastly.mirror.pkgbuild.com/$repo/os/$arch\n
+                           Server = https://archive.archlinux.org/repos/2026/10/15/$repo/os/$arch\n
+                           Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n
                            Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch")
         );
     }
