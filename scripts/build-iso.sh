@@ -43,7 +43,7 @@ cp -a /usr/share/archiso/configs/releng "$PROFILE"
 # Fastly Mirror für den ISO-Build (mkarchiso) und als Fallback im Live-System setzen
 cat > "$PROFILE/pacman.conf.mirrorlist" <<'MIRRORS'
 Server = https://fastly.mirror.pkgbuild.com/$repo/os/$arch
-Server = https://pkgbuild.com
+Server = https://fastly.mirror.pkgbuild.com/$repo/os/$arch
 MIRRORS
 
 # In die pacman.conf des Build-Profils einbinden (falls releng auf /etc/pacman.d/mirrorlist zeigt)
