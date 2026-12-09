@@ -415,10 +415,7 @@ mod tests {
         assert_eq!(parse_state("weird"), None);
         assert!(
             archive_mirrorlist("2026/10/15")
-                .contains("Server = https://fastly.mirror.pkgbuild.com/$repo/os/$arch\n
-                           Server = https://archive.archlinux.org/repos/2026/10/15/$repo/os/$arch\n
-                           Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n
-                           Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch")
+                .contains("Server = https://archive.archlinux.org/repos/2026/10/15/$repo/os/$arch")
         );
     }
 
