@@ -4,7 +4,7 @@
 //! [`CONFIG`]:
 //!
 //! ```json
-//! {"version": "0.5.0", "archive_date": "2026/10/15",
+//! {"version": "0.5.0", "archive_date": "",
 //!  "notes": ["Recents shows what each app was doing", "…"],
 //!  "package": {"url": "https://…/catostv-0.5.0.tar.zst",
 //!              "sha256": "<64 hex digits>"}}
