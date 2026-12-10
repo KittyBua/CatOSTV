@@ -85,6 +85,8 @@ pub const BASE_PACKAGES: &[&str] = &[
     "ntfsprogs",
     "nano",
     "wget",
+    "dcutil",
+    "i2c-tools",
     "tar",
     "unzip",
     "mkinitcpio",
