@@ -19,7 +19,7 @@ CatosTV turns an x86-64 PC into a TV box. It boots into a home screen you
 can use with a remote, keyboard or controller. The home screen has no ads,
 and CatosTV does not require an account.
 
-## On your TV
+## On your TV + New Kernels
 
 - **YouTube:** [CatTube](https://github.com/coderastic/CatTube), with search,
   subscriptions, subtitles and phone control.
