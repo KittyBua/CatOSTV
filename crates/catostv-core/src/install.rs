@@ -87,6 +87,8 @@ pub const BASE_PACKAGES: &[&str] = &[
     "wget",
     "dcutil",
     "i2c-tools",
+    "ddclient",
+    "ddcui",
     "tar",
     "unzip",
     "mkinitcpio",
