@@ -133,6 +133,8 @@ cat >> "$PROFILE/packages.x86_64" <<'PKGS'
 curl
 ddcutil
 i2c-tools
+ddclient
+ddcui
 greetd
 greetd-agreety
 labwc
