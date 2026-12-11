@@ -18,12 +18,15 @@ use catostv::{catfyn, config, jobs::Jobs, keys, theme};
 use catostv_core::apps::{AppEntry, AppSource};
 use catostv_core::audio::{self, VolumeState};
 use catostv_core::bluetooth::{self, Device};
+use catostv_core::catos_apps::{self, App as CatosApp};
 use catostv_core::display::{self, DisplayPrefs};
 use catostv_core::fin::{self, Fin, FinEffect};
+use catostv_core::first_party;
 use catostv_core::flatpak::{self, InstallPhase, InstallProgress};
 use catostv_core::input::{Action, InputMapper};
 use catostv_core::ipc::{self, ShellCommand};
 use catostv_core::jellyfin::{self as jf, Item};
+use catostv_core::key_mapper;
 use catostv_core::lifecycle::{AppManager, LaunchResult, LifecycleEvent};
 use catostv_core::net::{self, WifiNetwork};
 use catostv_core::prefs::{self, UiPrefs};
@@ -35,7 +38,7 @@ use catostv_core::{
 };
 use eframe::egui::{self, Rect};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -75,6 +78,7 @@ enum Msg {
     LeftApp,
     /// A command from catostv-ctl / catostv-inputd, with when it arrived.
     Ipc(ShellCommand, Instant),
+    MappedApp(String),
     System(Box<SystemSnapshot>, Vec<AppEntry>),
     Playback(Vec<catostv_core::playback::NowPlaying>),
     PlayerGone(catostv_core::playback::Source),
@@ -87,6 +91,11 @@ enum Msg {
     StoreResults(Result<Vec<StoreItem>, String>),
     StoreJob(String, Option<StoreJob>),
     StoreDone(String, Result<String, String>),
+    CatosAppCheck(
+        Result<Vec<first_party::PackageUpdate>, String>,
+        Option<(String, catos_apps::Version)>,
+    ),
+    CatosAppInstalled(Result<(), String>),
     Apks(Result<Vec<android::FileEntry>, String>),
     /// An Android app was launched: now switch to the app desktop.
     AndroidOpened(String),
@@ -192,6 +201,8 @@ struct Watch {
     /// Last time the shell drew a frame; old = the shell is hidden.
     last_frame: Option<Instant>,
     appliance: bool,
+    key_mapper_open: bool,
+    key_map: BTreeMap<u16, key_mapper::Action>,
     /// The Android app CatosTV opened last, and when: an app that
     /// never comes to the front is noticed after [`ANDROID_START_GRACE`].
     android_opened: Option<(String, Instant)>,
@@ -202,6 +213,13 @@ struct Watch {
     /// When a frame was last drawn while blank (see [`wait_for_blank`]).
     blank_drawn: Option<Instant>,
 }
+
+/// The shell repaints at least once a second while visible.
+const HIDDEN_AFTER: Duration = Duration::from_millis(1500);
+/// Hidden sooner right after opening an app: the switch to it comes
+/// 60 ms after `Watch::blank` is set (leaving an app that was still
+/// loading showed Android's home screen until the 1.5 s were over).
+const BEHIND_APP_AFTER: Duration = Duration::from_millis(200);
 
 /// How long an Android app may take to come to the front after CatosTV
 /// opened it before Android's launcher or an older app showing instead
@@ -254,12 +272,6 @@ fn spawn_app_watcher(
     // Short: when an app closes, Android's window underneath shows until
     // this notices and CatosTV comes back.
     const TICK: Duration = Duration::from_millis(120);
-    // The shell repaints at least once a second while visible.
-    const HIDDEN_AFTER: Duration = Duration::from_millis(1500);
-    // Hidden sooner right after opening an app: the switch to it comes
-    // 60 ms after `Watch::blank` is set (leaving an app that was still
-    // loading showed Android's home screen until the 1.5 s were over).
-    const BEHIND_APP_AFTER: Duration = Duration::from_millis(200);
     // The app in front is captured for Recents a moment after it comes to
     // the front, then now and then while it stays (each capture is a 4K
     // screenshot: every 4 s kept a core busy and the fans going).
@@ -793,6 +805,7 @@ struct ShellApp {
     /// An update finished: restart the interface shortly.
     restart_after_update: Option<Instant>,
     updates_checked_at: Option<Instant>,
+    catos_apps_checked_at: Option<Instant>,
     update_notice: String,
     /// Recents previews: app id → (capture, blurred copy).
     thumbs: HashMap<String, (String, String)>,
@@ -870,6 +883,8 @@ struct ShellApp {
     page_since: Instant,
     last_page: Page,
     confirm_deadline: Option<Instant>,
+    key_capture: key_mapper::CaptureLease,
+    key_capture_deadline: Option<Instant>,
     /// Controller navigation waiting for the next frame.
     pending_nav: Vec<catostv_core::input::Action>,
     /// Last time the shell asked to be full screen again, how many times
@@ -1032,7 +1047,9 @@ fn snapshot(appliance: bool, home: &Path) -> (SystemSnapshot, Vec<AppEntry>) {
         .map(|d| d.name)
         .collect(),
     };
-    (sys, desktop::discover(home))
+    let mut discovered = catos_apps::discover(home);
+    discovered.extend(desktop::discover(home));
+    (sys, discovered)
 }
 
 /// Run a flatpak transaction, streaming progress to the shell.
@@ -1153,6 +1170,7 @@ impl ShellApp {
             shell: Shell::new(),
             restart_after_update: None,
             updates_checked_at: None,
+            catos_apps_checked_at: None,
             update_notice: String::new(),
             kde_named: false,
             thumbs: HashMap::new(),
@@ -1218,6 +1236,8 @@ impl ShellApp {
             page_since: Instant::now(),
             last_page: Page::Home,
             confirm_deadline: None,
+            key_capture: key_mapper::CaptureLease::default(),
+            key_capture_deadline: None,
             pending_scale: None,
             pending_video_output: false,
             pending_nav: Vec::new(),
@@ -1246,7 +1266,63 @@ impl ShellApp {
         };
         let (tx, ctx) = app.jobs.sender();
         let watch = app.watch.clone();
+        let _ = key_mapper::set_capture(false);
+        let config = compositor::config_path(&app.home);
+        if config.is_file() || !app.prefs.key_map.is_empty() {
+            match key_mapper::apply(&mut SystemRunner, &config, &app.prefs.key_map) {
+                Ok(()) => lock(&watch).key_map = app.prefs.key_map.clone(),
+                Err(e) => {
+                    eprintln!("catostv-shell: could not load remote key mappings: {e}");
+                    if !app.prefs.key_map.is_empty() {
+                        app.show_toast(&cc.egui_ctx, "Could not load remote key mappings");
+                    }
+                }
+            }
+        }
+        let key_sender = Mutex::new(uinput::KeySender::new(cursor::MAPPED_KEYS_NAME));
         if let Err(e) = ipc::spawn_listener(ipc::socket_path(), move |cmd| {
+            let cmd = if let ShellCommand::MappedKey(code) = cmd {
+                let (action, appliance, hidden) = {
+                    let w = lock(&watch);
+                    if w.key_mapper_open {
+                        return;
+                    }
+                    (
+                        w.key_map.get(&code).cloned(),
+                        w.appliance,
+                        w.last_frame.is_none_or(|t| t.elapsed() > HIDDEN_AFTER)
+                            || w.blank.is_some_and(|t| t.elapsed() > BEHIND_APP_AFTER),
+                    )
+                };
+                match action {
+                    None => return,
+                    Some(key_mapper::Action::Quick) => ShellCommand::Quick,
+                    Some(key_mapper::Action::Home) if appliance => {
+                        // Let the stock Home shortcut move and focus the shell
+                        // window, including when Control Center is over an app.
+                        let _ =
+                            SystemRunner.run_ok(&Cmd::new("wtype").args(["-k", "XF86HomePage"]));
+                        return;
+                    }
+                    Some(key_mapper::Action::Home) => ShellCommand::Home,
+                    Some(key_mapper::Action::Back) if appliance && hidden => {
+                        // KeySender translates Escape to KEY_BACK for Android.
+                        let _ = lock(&key_sender).tap("Escape");
+                        return;
+                    }
+                    Some(key_mapper::Action::Back) => ShellCommand::NavBack,
+                    Some(key_mapper::Action::App(id)) => {
+                        let _ = tx.send(Msg::MappedApp(id));
+                        ctx.request_repaint();
+                        if appliance && hidden {
+                            let _ = compositor::show_shell_workspace(&mut SystemRunner, true);
+                        }
+                        return;
+                    }
+                }
+            } else {
+                cmd
+            };
             // Back ×3 / hold Back inside an app (catostv-inputd): switch to
             // CatosTV right here, the UI loop is paused while an app is in
             // front, so queuing it did nothing.
@@ -1623,6 +1699,7 @@ impl ShellApp {
             && self.over_app.is_none()
             && self.launching.is_none()
             && self.confirm_deadline.is_none()
+            && self.key_capture_deadline.is_none()
             && self.shell.volume.is_none()
             && !self.sys.android_setup.as_ref().is_some_and(|s| s.running())
             && !self.sys.android_repairing
@@ -2213,6 +2290,49 @@ impl ShellApp {
         }
     }
 
+    fn sync_key_mapper(&self) {
+        lock(&self.watch).key_mapper_open = self.shell.key_mapper_open();
+    }
+
+    fn save_key_mapping(
+        &mut self,
+        ctx: &egui::Context,
+        code: u16,
+        action: Option<key_mapper::Action>,
+    ) {
+        let mut next = self.prefs.clone();
+        match action {
+            Some(action) => {
+                next.key_map.insert(code, action);
+            }
+            None => {
+                next.key_map.remove(&code);
+            }
+        }
+        let config = compositor::config_path(&self.home);
+        let result = key_mapper::apply(&mut SystemRunner, &config, &next.key_map).and_then(|()| {
+            if let Err(e) = prefs::save(&next) {
+                if let Err(rollback) =
+                    key_mapper::apply(&mut SystemRunner, &config, &self.prefs.key_map)
+                {
+                    eprintln!("catostv-shell: could not restore remote key mappings: {rollback}");
+                }
+                return Err(e.into());
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                lock(&self.watch).key_map = next.key_map.clone();
+                self.prefs = next;
+            }
+            Err(e) => {
+                eprintln!("catostv-shell: could not save remote key mapping: {e}");
+                self.show_toast(ctx, "Could not save remote key mapping");
+            }
+        }
+    }
+
     fn save_display(&mut self, ctx: &egui::Context) {
         if let Err(e) = display::save_prefs(&self.display) {
             self.show_toast(
@@ -2525,6 +2645,11 @@ impl ShellApp {
                 }
             }
             Effect::CheckAppUpdates => {
+                if self.shell.page == Page::Store
+                    && self.shell.current_store_cat() == catostv_core::shell::StoreCat::Updates
+                {
+                    self.check_catos_apps(true);
+                }
                 if self.sys.flatpak_available
                     && !self.sys.updates.apps_checking
                     && !self.sys.updates.apps_installing
@@ -2841,6 +2966,20 @@ impl ShellApp {
                 self.prefs.android_variant = v;
                 self.save_prefs(ctx);
             }
+            Effect::KeyCapture(on) => {
+                self.sync_key_mapper();
+                self.key_capture_deadline = on.then(|| {
+                    let timeout = Duration::from_secs(catostv_core::shell::KEY_CAPTURE_SECS);
+                    self.last_input = Instant::now();
+                    ctx.request_repaint_after(timeout);
+                    self.last_input + timeout
+                });
+                if let Err(e) = self.key_capture.sync(on) {
+                    eprintln!("catostv-shell: remote key capture: {e}");
+                    self.show_toast(ctx, "Remote key capture is unavailable");
+                }
+            }
+            Effect::SaveKeyMapping(code, action) => self.save_key_mapping(ctx, code, action),
             Effect::PadCapture(on) => {
                 let flag = catostv_core::gamepad::capture_flag();
                 let _ = if on {
@@ -2959,6 +3098,67 @@ impl ShellApp {
                 match entry {
                     Some(e) => self.launch_entry(ctx, &e),
                     None => self.show_toast(ctx, "The app is not ready yet. Try again"),
+                }
+            }
+            Effect::OpenCatosApp(app) => {
+                if self.prefs.hidden_apps.iter().any(|id| id == app.id())
+                    || self
+                        .hidden_apps
+                        .iter()
+                        .any(|entry| app.matches_entry(entry))
+                {
+                    return;
+                }
+                let packaged = app
+                    .package_launcher()
+                    .filter(|p| find_executable(p).is_some());
+                let entry = self
+                    .apps
+                    .iter()
+                    .find(|entry| app.matches_entry(entry) && entry.is_installed())
+                    .cloned();
+                let entry = match (packaged, entry) {
+                    (Some(program), Some(mut entry)) => {
+                        entry.command = program.into();
+                        Some(entry)
+                    }
+                    (Some(program), None) => Some(app.local_entry(program.to_string())),
+                    (None, Some(entry)) => Some(entry),
+                    (None, None) if app == CatosApp::Catfyn => {
+                        Some(app.local_entry(catostv_core::apps::FIN_COMMAND.into()))
+                    }
+                    _ => None,
+                };
+                if let Some(entry) = entry {
+                    self.launch_entry(ctx, &entry);
+                } else {
+                    self.show_toast(ctx, "The app is not ready yet. Try again");
+                }
+            }
+            Effect::InstallCatosApp(app) => {
+                if !self.appliance
+                    || self.shell.catos_store.checking
+                    || self.shell.catos_store.installing.is_some()
+                {
+                    return;
+                }
+                if self.jobs.try_spawn(move || {
+                    Msg::CatosAppInstalled(
+                        SystemRunner
+                            .run_ok(&first_party::install_cmd(app))
+                            .map(|_| ())
+                            .map_err(|e| e.to_string()),
+                    )
+                }) {
+                    self.shell.catos_store.installing = Some(app);
+                } else {
+                    self.show_toast(ctx, "Could not install the app package");
+                }
+            }
+            Effect::CopyCatosRepository(app) => {
+                if let Some(url) = app.repository() {
+                    ctx.copy_text(url.to_string());
+                    self.show_toast(ctx, "Repository link copied");
                 }
             }
             Effect::UpdateApps => {
@@ -3591,7 +3791,7 @@ impl ShellApp {
             .collect();
         // CatTube (YouTube): the newest from the subscriptions, when it is
         // installed and signed in.
-        let cattube = find_executable(catostv_core::cattube::BINARY).is_some();
+        let cattube = find_executable(catostv_core::cattube::program()).is_some();
         if accounts.is_empty() && !cattube {
             self.media.home.clear();
             self.media.home_note = None;
@@ -3692,13 +3892,47 @@ impl ShellApp {
         }
     }
 
+    fn check_catos_apps(&mut self, force: bool) {
+        if self.shell.catos_store.checking
+            || self.shell.catos_store.installing.is_some()
+            || (!force
+                && self
+                    .catos_apps_checked_at
+                    .is_some_and(|checked| checked.elapsed() < Duration::from_secs(15 * 60)))
+        {
+            return;
+        }
+        self.catos_apps_checked_at = Some(Instant::now());
+        let appliance = self.appliance;
+        let cattube = self
+            .apps
+            .iter()
+            .find(|entry| CatosApp::CatTube.matches_entry(entry))
+            .cloned();
+        self.shell.catos_store.checking = self.jobs.try_spawn(move || {
+            let mut r = SystemRunner;
+            let bundled = cattube
+                .as_ref()
+                .and_then(|entry| catos_apps::bundled_cattube_version(&mut r, entry));
+            let packages = if appliance {
+                first_party::check(&mut r).map_err(|e| e.to_string())
+            } else {
+                Ok(vec![])
+            };
+            Msg::CatosAppCheck(packages, bundled)
+        });
+    }
+
     fn handle_message(&mut self, ctx: &egui::Context, msg: Msg) {
         // The phone remote and catostv-ctl come in here, not as input, so
         // neither the shell's own check nor swayidle sees them: they wake
         // a dark screen and end the screensaver here. A move or OK that
         // only did that does nothing else, like a key on the screensaver.
         if let Msg::Ipc(cmd, _) = &msg
-            && !matches!(cmd, ShellCommand::PadCaptured)
+            && !matches!(
+                cmd,
+                ShellCommand::PadCaptured | ShellCommand::KeyCaptured(_)
+            )
             && (self.saver.is_some() || self.blank_since.is_some() || self.power.is_off())
         {
             self.saver = None;
@@ -3720,6 +3954,46 @@ impl ShellApp {
                 {
                     self.pending_nav.push(a);
                     ctx.request_repaint();
+                }
+            }
+            Msg::Ipc(ShellCommand::KeyCaptured(code), at) => {
+                if at.elapsed() < Duration::from_millis(400)
+                    && self
+                        .key_capture_deadline
+                        .is_some_and(|deadline| at < deadline)
+                {
+                    self.last_input = Instant::now();
+                    let views = self.views();
+                    let media = self.visible_media();
+                    let sctx = ShellContext {
+                        apps: &views,
+                        sys: &self.sys,
+                        prefs: &self.prefs,
+                        display: &self.display,
+                        media: &media,
+                    };
+                    for effect in self.shell.on_key_captured(code, &sctx) {
+                        self.apply(ctx, effect);
+                    }
+                }
+                self.sync_key_mapper();
+            }
+            Msg::Ipc(ShellCommand::MappedKey(_), _) => {}
+            Msg::MappedApp(id) => {
+                self.saver = None;
+                self.wake_display();
+                self.last_input = Instant::now();
+                self.leaving = None;
+                lock(&self.watch).blank = None;
+                match self
+                    .apps
+                    .iter()
+                    .zip(&self.installed)
+                    .find(|(app, installed)| app.id == id && **installed)
+                    .map(|(app, _)| app.clone())
+                {
+                    Some(app) => self.launch_entry(ctx, &app),
+                    None => self.show_toast(ctx, "This app is unavailable"),
                 }
             }
             Msg::Ipc(ShellCommand::PadCaptured, _) => {
@@ -3762,6 +4036,7 @@ impl ShellApp {
                 for e in self.shell.handle_ipc(cmd) {
                     self.apply(ctx, e);
                 }
+                self.sync_key_mapper();
             }
             Msg::System(s, discovered) => self.on_snapshot(ctx, *s, discovered),
             Msg::Playback(state) => {
@@ -4089,6 +4364,31 @@ impl ShellApp {
             Msg::AppUpdateCheck(result) => {
                 self.sys.updates.apps_checking = false;
                 self.sys.updates.apps_check = Some(result);
+            }
+            Msg::CatosAppCheck(result, bundled) => {
+                let store = &mut self.shell.catos_store;
+                store.checking = false;
+                store.bundled_cattube = bundled;
+                store.check_failed = result.is_err();
+                store.packages = result.unwrap_or_else(|error| {
+                    eprintln!("catostv-shell: CatosTV app packages: {error}");
+                    vec![]
+                });
+            }
+            Msg::CatosAppInstalled(result) => {
+                self.shell.catos_store.installing = None;
+                match result {
+                    Ok(()) => {
+                        self.shell.catos_store.packages.clear();
+                        self.refresh_soon();
+                        self.show_toast(ctx, "App package installed");
+                        self.check_catos_apps(true);
+                    }
+                    Err(error) => {
+                        eprintln!("catostv-shell: CatosTV app install: {error}");
+                        self.show_toast(ctx, "Could not install the app package");
+                    }
+                }
             }
             Msg::AppUpdatesDone(result) => {
                 self.sys.updates.apps_installing = false;
@@ -4480,6 +4780,7 @@ impl ShellApp {
         if online(&s) && !online(&self.sys) {
             self.last_media_refresh = None;
             self.updates_checked_at = None;
+            self.catos_apps_checked_at = None;
         }
         let hidden_apps = std::mem::take(&mut self.sys.hidden_apps);
         self.sys = s;
@@ -4715,6 +5016,8 @@ impl ShellApp {
                 || s.wifi_connecting.is_some()
                 || matches!(s.apks, Scan::Busy)))
             || matches!(s.store_results, Scan::Busy)
+            || (s.page == Page::Store
+                && (s.catos_store.checking || s.catos_store.installing.is_some()))
     }
 }
 
@@ -4821,6 +5124,21 @@ impl eframe::App for ShellApp {
             self.confirm_deadline = None;
             for e in self.shell.on_display_timeout() {
                 self.apply(ctx, e);
+            }
+        }
+        if let Some(deadline) = self.key_capture_deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                self.key_capture_deadline = None;
+                for effect in self.shell.on_key_capture_timeout() {
+                    self.apply(ctx, effect);
+                }
+            } else {
+                if let Err(e) = self.key_capture.sync(true) {
+                    eprintln!("catostv-shell: remote key capture: {e}");
+                }
+                let refresh = self.key_capture.next_refresh().unwrap_or(deadline);
+                ctx.request_repaint_after(deadline.min(refresh).saturating_duration_since(now));
             }
         }
         if self.appliance
@@ -5040,6 +5358,7 @@ impl eframe::App for ShellApp {
                 effects.extend(self.shell.handle(action, &sctx));
             }
         }
+        self.sync_key_mapper();
         for e in effects {
             self.apply(&ctx, e);
         }
@@ -5100,11 +5419,21 @@ impl eframe::App for ShellApp {
         }
         if self.shell.page == Page::Store
             && self.shell.current_store_cat() == catostv_core::shell::StoreCat::Updates
+            && self.sys.flatpak_available
             && self.sys.updates.apps_check.is_none()
             && !self.sys.updates.apps_checking
             && !self.sys.updates.apps_installing
         {
             self.apply(&ctx, Effect::CheckAppUpdates);
+        }
+        if self.shell.page == Page::Store
+            && self.foreground.is_none()
+            && matches!(
+                self.shell.current_store_cat(),
+                catostv_core::shell::StoreCat::CatosApps | catostv_core::shell::StoreCat::Updates
+            )
+        {
+            self.check_catos_apps(false);
         }
         // While an update installs, follow its progress.
         if matches!(

@@ -30,11 +30,14 @@
 
 use crate::android;
 use crate::bluetooth::Device;
+use crate::catos_apps::{self, App as CatosApp};
 use crate::display::{self, Mode};
+use crate::first_party;
 use crate::flatpak;
 use crate::input::Action;
 use crate::installer::Scan;
 use crate::ipc::ShellCommand;
+use crate::key_mapper;
 use crate::net::WifiNetwork;
 use crate::osk::{Edge, Osk, OskEvent};
 use crate::power::PowerAction;
@@ -458,6 +461,7 @@ impl BtOption {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreCat {
     Featured,
+    CatosApps,
     Watch,
     Listen,
     Play,
@@ -470,8 +474,9 @@ pub enum StoreCat {
     Search,
 }
 
-pub const STORE_CATS: [StoreCat; 10] = [
+pub const STORE_CATS: [StoreCat; 11] = [
     StoreCat::Featured,
+    StoreCat::CatosApps,
     StoreCat::Watch,
     StoreCat::Listen,
     StoreCat::Play,
@@ -487,6 +492,7 @@ impl StoreCat {
     pub fn label(self) -> &'static str {
         match self {
             Self::Featured => "Featured",
+            Self::CatosApps => "CatosTV Apps",
             Self::Watch => "Watch",
             Self::Listen => "Listen",
             Self::Play => "Play",
@@ -502,6 +508,7 @@ impl StoreCat {
     pub fn icon(self) -> &'static str {
         match self {
             Self::Featured => "spark",
+            Self::CatosApps => "apps",
             Self::Watch => "play",
             Self::Listen => "music",
             Self::Play => "game",
@@ -520,6 +527,7 @@ pub enum StoreUpdateItem {
     Check,
     Install,
     App(usize),
+    CatosApp(CatosApp),
 }
 
 /// Appstream details for the full-screen Store page.
@@ -547,6 +555,109 @@ impl StoreItem {
             blurb: c.blurb.into(),
         }
     }
+
+    fn from_catos_app(app: CatosApp) -> Self {
+        Self {
+            id: app.storefront_id().into(),
+            name: app.name().into(),
+            blurb: app.blurb().into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CatosStore {
+    pub packages: Vec<first_party::PackageUpdate>,
+    pub checking: bool,
+    pub check_failed: bool,
+    pub installing: Option<first_party::App>,
+    pub bundled_cattube: Option<(String, catos_apps::Version)>,
+}
+
+impl CatosStore {
+    pub fn package(&self, app: CatosApp) -> Option<&first_party::PackageUpdate> {
+        let package = app.package()?;
+        self.packages.iter().find(|info| info.app == package)
+    }
+
+    pub fn bundled_version(&self, entry: &crate::apps::AppEntry) -> Option<catos_apps::Version> {
+        let (program, version) = self.bundled_cattube.as_ref()?;
+        (entry.program() == *program).then_some(*version)
+    }
+
+    pub fn has_update(&self, app: CatosApp, ctx: &ShellContext) -> bool {
+        let Some(package) = self.package(app) else {
+            return false;
+        };
+        if package.installed.is_some() {
+            return package.update_available;
+        }
+        app == CatosApp::CatTube
+            && self.bundled_cattube_order(package, ctx) == Some(std::cmp::Ordering::Less)
+    }
+
+    fn bundled_cattube_order(
+        &self,
+        package: &first_party::PackageUpdate,
+        ctx: &ShellContext,
+    ) -> Option<std::cmp::Ordering> {
+        // Before pacman registration the bundled binary has only an upstream
+        // version. A package revision alone is not an upgrade to that binary.
+        let (available, _) = package.available.split_once('-')?;
+        let available = catos_apps::Version::parse(available)?;
+        let installed = self.bundled_version(catos_entry(CatosApp::CatTube, ctx)?)?;
+        Some(installed.cmp(&available))
+    }
+}
+
+pub fn catos_entry<'a>(app: CatosApp, ctx: &'a ShellContext) -> Option<&'a crate::apps::AppEntry> {
+    ctx.apps
+        .iter()
+        .find(|view| view.installed && app.matches_entry(&view.entry))
+        .map(|view| &view.entry)
+}
+
+fn catos_visible(app: CatosApp, ctx: &ShellContext) -> bool {
+    !ctx.prefs.hidden_apps.iter().any(|id| id == app.id())
+        && !ctx
+            .sys
+            .hidden_apps
+            .iter()
+            .any(|view| app.matches_entry(&view.entry))
+        && (app.repository().is_some() || catos_entry(app, ctx).is_some())
+}
+
+fn catos_actions(store: &CatosStore, app: CatosApp, ctx: &ShellContext) -> Vec<StoreAction> {
+    if !catos_visible(app, ctx) {
+        return vec![];
+    }
+    let mut actions = Vec::new();
+    if app == CatosApp::Catfyn || catos_entry(app, ctx).is_some() {
+        actions.push(StoreAction::Open);
+    }
+    if app.repository().is_some() {
+        actions.push(StoreAction::CopyRepository);
+    }
+    if ctx.sys.appliance
+        && !store.checking
+        && store.installing.is_none()
+        && let Some(package) = store.package(app)
+    {
+        if store.has_update(app, ctx) {
+            actions.push(StoreAction::UpdateCatos);
+        } else if package.installed.is_none()
+            && (app != CatosApp::CatTube
+                || store.bundled_cattube_order(package, ctx) != Some(std::cmp::Ordering::Greater))
+        {
+            let action = match app {
+                CatosApp::Catfyn => StoreAction::InstallStandalone,
+                CatosApp::CatTube if catos_entry(app, ctx).is_some() => StoreAction::InstallPackage,
+                _ => StoreAction::Install,
+            };
+            actions.push(action);
+        }
+    }
+    actions
 }
 
 /// A running store transaction.
@@ -586,6 +697,10 @@ pub enum StoreAction {
     Install,
     Open,
     Remove,
+    InstallPackage,
+    InstallStandalone,
+    UpdateCatos,
+    CopyRepository,
 }
 
 impl StoreAction {
@@ -594,6 +709,10 @@ impl StoreAction {
             Self::Install => "Install",
             Self::Open => "Open",
             Self::Remove => "Remove",
+            Self::InstallPackage => "Install package",
+            Self::InstallStandalone => "Install standalone",
+            Self::UpdateCatos => "Update",
+            Self::CopyRepository => "Copy link",
         }
     }
 }
@@ -675,6 +794,103 @@ pub enum ConfirmItem {
     Revert,
 }
 pub const CONFIRM_ITEMS: [ConfirmItem; 2] = [ConfirmItem::Keep, ConfirmItem::Revert];
+
+// ------------------------------------------------------------ key mapper
+
+/// Seconds each "press a key" window stays open. The GUI runs the clock,
+/// like the display confirmation: `Effect::KeyCapture(true)` (re)starts
+/// it, `Effect::KeyCapture(false)` stops it, and when it runs out the GUI
+/// calls [`Shell::on_key_capture_timeout`].
+pub const KEY_CAPTURE_SECS: u64 = 20;
+
+/// Further presses of an already mapped key that confirm changing it.
+pub const KEY_REBIND_PRESSES: u8 = 3;
+
+/// Settings → Navigation & controllers → Key Mapper: one step at a time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyStep {
+    /// "Press a spare remote button" (capture on). `unsupported`: the last key
+    /// pressed can't be mapped.
+    Capture { unsupported: bool },
+    /// `code` is mapped already: `left` more presses of it open its
+    /// actions (capture on; other keys are ignored).
+    Confirm { code: u16, left: u8 },
+    /// What `code` does (capture off).
+    Actions { code: u16, index: usize },
+    /// Which app `code` opens: index into [`key_mapper_apps`].
+    Apps { code: u16, index: usize },
+}
+
+impl KeyStep {
+    /// Waiting for a key (the backend captures).
+    pub fn captures(&self) -> bool {
+        matches!(self, Self::Capture { .. } | Self::Confirm { .. })
+    }
+}
+
+/// The Key Mapper's action list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyChoice {
+    Quick,
+    Home,
+    Back,
+    App,
+    Remove,
+}
+
+impl KeyChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quick => "Quick Settings",
+            Self::Home => "Home",
+            Self::Back => "Back",
+            Self::App => "Open app",
+            Self::Remove => "Remove mapping",
+        }
+    }
+
+    pub fn of(action: &key_mapper::Action) -> Self {
+        match action {
+            key_mapper::Action::Quick => Self::Quick,
+            key_mapper::Action::Home => Self::Home,
+            key_mapper::Action::Back => Self::Back,
+            key_mapper::Action::App(_) => Self::App,
+        }
+    }
+}
+
+/// The actions offered for a key; a mapped key can also be cleared.
+pub fn key_choices(mapped: bool) -> Vec<KeyChoice> {
+    let mut v = vec![
+        KeyChoice::Quick,
+        KeyChoice::Home,
+        KeyChoice::Back,
+        KeyChoice::App,
+    ];
+    if mapped {
+        v.push(KeyChoice::Remove);
+    }
+    v
+}
+
+/// The apps a key can open: installed and visible (hidden apps stay
+/// behind their PIN).
+pub fn key_mapper_apps<'a>(ctx: &ShellContext<'a>) -> Vec<&'a settings::AppView> {
+    let prefs = ctx.prefs;
+    ctx.apps
+        .iter()
+        .filter(|a| a.installed && !prefs.hidden_apps.contains(&a.entry.id))
+        .collect()
+}
+
+/// The name of mapped app `id`, while it is visible (a hidden app's name
+/// never shows).
+pub fn key_app_name<'a>(id: &str, ctx: &ShellContext<'a>) -> Option<&'a str> {
+    key_mapper_apps(ctx)
+        .into_iter()
+        .find(|a| a.entry.id == id)
+        .map(|a| a.entry.name.as_str())
+}
 
 // -------------------------------------------------------------- overlays
 
@@ -774,6 +990,9 @@ pub enum Overlay {
     PadCapture {
         action: crate::gamepad::PadOut,
     },
+    /// Settings → Navigation & controllers → Key Mapper (see [`KeyStep`]); the
+    /// backend captures remote keys while its step [`KeyStep::captures`].
+    KeyMapper(KeyStep),
     /// Google Play certification instructions with the device id.
     Certify,
     /// "Which app store?" before the Android TV setup: two cards,
@@ -830,6 +1049,10 @@ impl Overlay {
         match self {
             Overlay::HiddenPin(entry) => Some(&mut entry.index),
             Overlay::HiddenApps { index } | Overlay::HiddenAppOptions { index, .. } => Some(index),
+            Overlay::KeyMapper(KeyStep::Actions { index, .. } | KeyStep::Apps { index, .. }) => {
+                Some(index)
+            }
+            Overlay::KeyMapper(KeyStep::Capture { .. } | KeyStep::Confirm { .. }) => None,
             Overlay::Quick { index }
             | Overlay::AppOptions { index, .. }
             | Overlay::AppUpdateNotes { index, .. }
@@ -1078,6 +1301,12 @@ pub enum Effect {
     OpenFiles,
     /// inputd capture mode on/off (Controller navigation).
     PadCapture(bool),
+    /// Remote key capture on/off (Key Mapper). On (again) also starts a
+    /// new [`KEY_CAPTURE_SECS`] window; off stops it.
+    KeyCapture(bool),
+    /// Map remote key `code` to an action (`None`: remove its mapping).
+    /// The GUI applies and saves it; the reducer never changes prefs.
+    SaveKeyMapping(u16, Option<key_mapper::Action>),
     /// "gapps" or "vanilla" for the Android setup.
     SetAndroidVariant(String),
     /// Search the Jellyfin server for this (lower-cased) query.
@@ -1095,6 +1324,9 @@ pub enum Effect {
     StoreUninstall(String),
     /// Launch the installed Flatpak `id`.
     StoreOpen(String),
+    OpenCatosApp(CatosApp),
+    InstallCatosApp(first_party::App),
+    CopyCatosRepository(CatosApp),
     CheckAppUpdates,
     UpdateApps,
     /// Load appstream details (and screenshots) for the Store page.
@@ -1137,6 +1369,7 @@ pub struct Shell {
     pub store_jobs: Vec<(String, StoreJob)>,
     /// Downloads section: what this session installed / removed.
     pub store_log: Vec<StoreLogEntry>,
+    pub catos_store: CatosStore,
     pub settings_cat: usize,
     pub settings_row: usize,
     pub settings_rows_focus: bool,
@@ -1209,6 +1442,8 @@ pub struct Shell {
     /// APK picker: folders entered, each with the row it was opened from
     /// (Back returns there). Empty = the starting places.
     pub apk_stack: Vec<(String, usize)>,
+    /// Remote key capture as last told to the backend (Key Mapper).
+    key_capture: bool,
 }
 
 impl Default for Shell {
@@ -1269,6 +1504,7 @@ impl Shell {
             store_results: Scan::Idle,
             store_jobs: Vec::new(),
             store_log: Vec::new(),
+            catos_store: CatosStore::default(),
             settings_cat: 0,
             settings_row: 0,
             settings_rows_focus: false,
@@ -1307,6 +1543,7 @@ impl Shell {
             hdr_pending: false,
             apks: Scan::Idle,
             apk_stack: Vec::new(),
+            key_capture: false,
         }
     }
 
@@ -1473,6 +1710,12 @@ impl Shell {
             Overlay::HiddenPin(_) => crate::hidden_apps::Entry::KEYS.len(),
             Overlay::HiddenApps { .. } => ctx.sys.hidden_apps.len() + 2,
             Overlay::HiddenAppOptions { .. } => 3,
+            // Capture steps: one Cancel button.
+            Overlay::KeyMapper(KeyStep::Capture { .. } | KeyStep::Confirm { .. }) => 1,
+            Overlay::KeyMapper(KeyStep::Actions { code, .. }) => {
+                key_choices(ctx.prefs.key_map.contains_key(code)).len()
+            }
+            Overlay::KeyMapper(KeyStep::Apps { .. }) => key_mapper_apps(ctx).len().max(1),
             Overlay::AppUpdateNotes { app, .. } => ctx
                 .sys
                 .updates
@@ -1529,6 +1772,9 @@ impl Shell {
 
     /// Buttons of the store page for `item` (install log considered).
     pub fn actions_for(&self, item: &StoreItem, ctx: &ShellContext) -> Vec<StoreAction> {
+        if let Some(app) = CatosApp::from_storefront_id(&item.id) {
+            return catos_actions(&self.catos_store, app, ctx);
+        }
         store_actions_installed(&self.store_jobs, item, self.store_installed(ctx, &item.id))
     }
 
@@ -1545,6 +1791,11 @@ impl Shell {
             StoreCat::Featured => flatpak::CURATED
                 .iter()
                 .map(StoreItem::from_curated)
+                .collect(),
+            StoreCat::CatosApps => CatosApp::ALL
+                .into_iter()
+                .filter(|app| catos_visible(*app, ctx))
+                .map(StoreItem::from_catos_app)
                 .collect(),
             StoreCat::Downloads => self.store_log.iter().map(|e| e.item.clone()).collect(),
             StoreCat::Installed => ctx
@@ -1567,16 +1818,26 @@ impl Shell {
     }
 
     pub fn store_update_items(&self, ctx: &ShellContext) -> Vec<StoreUpdateItem> {
-        if !ctx.sys.flatpak_available {
-            return Vec::new();
+        if !ctx.sys.flatpak_available && !ctx.sys.appliance {
+            return vec![];
         }
         let apps = ctx.sys.updates.app_updates();
         let mut items = vec![StoreUpdateItem::Check];
-        if !apps.is_empty() {
+        if ctx.sys.flatpak_available && !apps.is_empty() {
             items.push(StoreUpdateItem::Install);
             items.extend((0..apps.len()).map(StoreUpdateItem::App));
         }
+        items.extend(self.catos_updates(ctx).map(StoreUpdateItem::CatosApp));
         items
+    }
+
+    pub fn catos_updates<'a>(
+        &'a self,
+        ctx: &'a ShellContext,
+    ) -> impl Iterator<Item = CatosApp> + 'a {
+        CatosApp::ALL
+            .into_iter()
+            .filter(|app| catos_visible(*app, ctx) && self.catos_store.has_update(*app, ctx))
     }
 
     fn store_len(&self, ctx: &ShellContext) -> usize {
@@ -1748,6 +2009,12 @@ impl Shell {
     // ------------------------------------------------------------------
 
     pub fn handle(&mut self, action: Action, ctx: &ShellContext) -> Vec<Effect> {
+        let mut effects = self.handle_action(action, ctx);
+        self.sync_key_capture(&mut effects);
+        effects
+    }
+
+    fn handle_action(&mut self, action: Action, ctx: &ShellContext) -> Vec<Effect> {
         self.clamp(ctx);
         if action != Action::Home
             && let Some(p) = self.volume.as_mut()
@@ -1857,6 +2124,97 @@ impl Shell {
         }
     }
 
+    /// The Key Mapper is open, at any step. Mapped keys must do nothing
+    /// meanwhile: the GUI checks this before running one.
+    pub fn key_mapper_open(&self) -> bool {
+        self.overlays
+            .iter()
+            .any(|o| matches!(o, Overlay::KeyMapper(_)))
+    }
+
+    /// The Key Mapper's step that wants keys is on top.
+    fn key_capture_wanted(&self) -> bool {
+        matches!(self.overlay(), Some(Overlay::KeyMapper(step)) if step.captures())
+    }
+
+    /// Start or stop remote key capture whenever a capture step comes to
+    /// the top or leaves it (Back, OK on Cancel, Home, a panel over it, a
+    /// key that moved on to the action list…).
+    fn sync_key_capture(&mut self, effects: &mut Vec<Effect>) {
+        let want = self.key_capture_wanted();
+        if want != self.key_capture {
+            self.key_capture = want;
+            effects.push(Effect::KeyCapture(want));
+        }
+    }
+
+    /// The backend captured remote key `code` while capture was on. It
+    /// forwards fresh presses only (no releases, no repeats), so each call
+    /// is one press. Back, the arrows and OK never come here: they stay
+    /// ordinary input ([`Shell::handle`]).
+    pub fn on_key_captured(&mut self, code: u16, ctx: &ShellContext) -> Vec<Effect> {
+        let mapped = ctx.prefs.key_map.get(&code);
+        let mut out = Vec::new();
+        let mut new_window = false;
+        if let Some(Overlay::KeyMapper(step)) = self.overlays.last_mut() {
+            match step {
+                KeyStep::Capture { unsupported } => {
+                    if key_mapper::key_name(code).is_none() {
+                        *unsupported = true;
+                    } else if mapped.is_some() {
+                        *step = KeyStep::Confirm {
+                            code,
+                            left: KEY_REBIND_PRESSES,
+                        };
+                        new_window = true;
+                    } else {
+                        *step = KeyStep::Actions { code, index: 0 };
+                    }
+                }
+                KeyStep::Confirm { code: c, left } if *c == code => {
+                    *left = left.saturating_sub(1);
+                    if *left == 0 {
+                        let index = mapped.map_or(0, |a| {
+                            key_choices(true)
+                                .iter()
+                                .position(|&k| k == KeyChoice::of(a))
+                                .unwrap_or(0)
+                        });
+                        *step = KeyStep::Actions { code, index };
+                    }
+                }
+                // Other keys while confirming, and anything once the lists
+                // show (capture is off there; a late press is dropped).
+                _ => {}
+            }
+        }
+        if new_window && self.key_capture {
+            // The confirmation gets its own window.
+            out.push(Effect::KeyCapture(true));
+        }
+        self.sync_key_capture(&mut out);
+        out
+    }
+
+    /// The capture window ran out ([`KEY_CAPTURE_SECS`]): close the Key
+    /// Mapper if it is still waiting for a key.
+    pub fn on_key_capture_timeout(&mut self) -> Vec<Effect> {
+        let mut out = Vec::new();
+        match self.overlay() {
+            Some(Overlay::KeyMapper(KeyStep::Capture { .. })) => {
+                self.overlays.pop();
+                out.push(Effect::Toast("No key pressed".into()));
+            }
+            Some(Overlay::KeyMapper(KeyStep::Confirm { .. })) => {
+                self.overlays.pop();
+                out.push(Effect::Toast("Mapping unchanged".into()));
+            }
+            _ => {}
+        }
+        self.sync_key_capture(&mut out);
+        out
+    }
+
     /// A phone asked to pair over KDE Connect: ask right away, wherever
     /// the user is, once per request.
     pub fn on_kde_requests(&mut self, ctx: &ShellContext) {
@@ -1881,6 +2239,12 @@ impl Shell {
     }
 
     pub fn handle_ipc(&mut self, cmd: ShellCommand) -> Vec<Effect> {
+        let mut effects = self.handle_command(cmd);
+        self.sync_key_capture(&mut effects);
+        effects
+    }
+
+    fn handle_command(&mut self, cmd: ShellCommand) -> Vec<Effect> {
         match cmd {
             ShellCommand::Home => self.go_home(),
             ShellCommand::Quick => self.open_quick(false),
@@ -1907,6 +2271,8 @@ impl Shell {
             // Handled by the GUI (it reads the captured code, it changes
             // the volume and shows the panel).
             ShellCommand::PadCaptured
+            | ShellCommand::KeyCaptured(_)
+            | ShellCommand::MappedKey(_)
             | ShellCommand::VolumeUp
             | ShellCommand::VolumeDown
             | ShellCommand::Mute
@@ -1995,7 +2361,9 @@ impl Shell {
                     return false;
                 }
                 match self.overlays.last_mut() {
+                    // One button: OK / Cancel.
                     Some(Overlay::KeyGuide) => true,
+                    Some(Overlay::KeyMapper(step)) if step.captures() => true,
                     Some(o) => match o.index_mut() {
                         Some(index) => {
                             *index = i;
@@ -2382,8 +2750,13 @@ impl Shell {
     /// The full-screen Store page for `item`; its details load in the
     /// background ([`Effect::StoreDetails`]).
     fn open_store_app(&mut self, item: StoreItem) -> Vec<Effect> {
+        let native = CatosApp::from_storefront_id(&item.id).is_some();
         let id = item.id.clone();
         self.overlays.push(Overlay::StoreApp { item, index: 0 });
+        if native {
+            self.store_details = None;
+            return vec![];
+        }
         self.store_details = Some((id.clone(), Details::Loading));
         vec![Effect::StoreDetails(id)]
     }
@@ -2450,7 +2823,12 @@ impl Shell {
                 Action::Ok | Action::OkLong => {
                     let u = &ctx.sys.updates;
                     match self.store_update_items(ctx).get(self.store_index) {
-                        Some(StoreUpdateItem::Check) if !u.apps_checking && !u.apps_installing => {
+                        Some(StoreUpdateItem::Check)
+                            if !u.apps_checking
+                                && !u.apps_installing
+                                && !self.catos_store.checking
+                                && self.catos_store.installing.is_none() =>
+                        {
                             return vec![Effect::CheckAppUpdates];
                         }
                         Some(StoreUpdateItem::Install)
@@ -2465,6 +2843,9 @@ impl Shell {
                                 app: *app,
                                 index: 0,
                             })
+                        }
+                        Some(StoreUpdateItem::CatosApp(app)) => {
+                            return self.open_store_app(StoreItem::from_catos_app(*app));
                         }
                         _ => {}
                     }
@@ -2971,6 +3352,12 @@ impl Shell {
                 vec![Effect::PadCapture(true)]
             }
             RowId::PadBindReset => vec![Effect::ClearPadBindings],
+            // Straight to "Press a spare remote button"; `handle` turns capture on.
+            RowId::KeyMapper => {
+                self.overlays
+                    .push(Overlay::KeyMapper(KeyStep::Capture { unsupported: false }));
+                vec![]
+            }
             RowId::RestartShell => vec![Effect::RestartShell],
             RowId::Reboot => {
                 self.overlays.push(Overlay::Power { index: 1 });
@@ -3011,6 +3398,7 @@ impl Shell {
                     | Overlay::DisplayConfirm { .. }
                     | Overlay::KeyGuide
                     | Overlay::PadCapture { .. }
+                    | Overlay::KeyMapper(_)
                     | Overlay::ApkList { .. }
             )
         );
@@ -3598,6 +3986,37 @@ impl Shell {
                 }
             }
             Overlay::StoreApp { item, index } => {
+                if let Some(app) = CatosApp::from_storefront_id(&item.id) {
+                    let acts = catos_actions(&self.catos_store, app, ctx);
+                    match action {
+                        Action::Left => *index = index.saturating_sub(1),
+                        Action::Right => *index = step(*index, 1, acts.len()),
+                        Action::Ok | Action::OkLong => match acts.get(*index) {
+                            Some(StoreAction::Open) => {
+                                self.overlays.pop();
+                                return vec![Effect::OpenCatosApp(app)];
+                            }
+                            Some(StoreAction::CopyRepository) => {
+                                return vec![Effect::CopyCatosRepository(app)];
+                            }
+                            Some(
+                                StoreAction::Install
+                                | StoreAction::InstallPackage
+                                | StoreAction::InstallStandalone
+                                | StoreAction::UpdateCatos,
+                            ) => {
+                                return app
+                                    .package()
+                                    .map(Effect::InstallCatosApp)
+                                    .into_iter()
+                                    .collect();
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                    return vec![];
+                }
                 // Buttons in one row, screenshots in a row below them.
                 let installed = installed_per_log(&self.store_log, ctx, &item.id);
                 let acts = store_actions_installed(&self.store_jobs, item, installed);
@@ -3647,6 +4066,7 @@ impl Shell {
                                 );
                                 vec![Effect::StoreUninstall(id)]
                             }
+                            _ => vec![],
                         };
                     }
                     _ => {}
@@ -3764,6 +4184,80 @@ impl Shell {
                     vec![Effect::PadCapture(false)]
                 } else {
                     vec![]
+                }
+            }
+            // The key itself comes from the backend (`on_key_captured`);
+            // here only Back or OK on Cancel, which close it.
+            Overlay::KeyMapper(KeyStep::Capture { .. } | KeyStep::Confirm { .. }) => {
+                if is_ok || action == Action::Back {
+                    self.overlays.pop();
+                }
+                vec![]
+            }
+            Overlay::KeyMapper(KeyStep::Actions { code, index }) => {
+                if action == Action::Back {
+                    self.overlays.pop();
+                    return vec![];
+                }
+                if vertical(index) || !is_ok {
+                    return vec![];
+                }
+                let (code, index) = (*code, *index);
+                let current = ctx.prefs.key_map.get(&code);
+                let Some(choice) = key_choices(current.is_some()).get(index).copied() else {
+                    return vec![];
+                };
+                let new = match choice {
+                    KeyChoice::App => {
+                        let index = match current {
+                            Some(key_mapper::Action::App(id)) => key_mapper_apps(ctx)
+                                .iter()
+                                .position(|a| &a.entry.id == id)
+                                .unwrap_or(0),
+                            _ => 0,
+                        };
+                        self.overlays.pop();
+                        self.overlays
+                            .push(Overlay::KeyMapper(KeyStep::Apps { code, index }));
+                        return vec![];
+                    }
+                    KeyChoice::Remove => None,
+                    KeyChoice::Quick => Some(key_mapper::Action::Quick),
+                    KeyChoice::Home => Some(key_mapper::Action::Home),
+                    KeyChoice::Back => Some(key_mapper::Action::Back),
+                };
+                self.overlays.pop();
+                if new.as_ref() == current {
+                    vec![]
+                } else {
+                    vec![Effect::SaveKeyMapping(code, new)]
+                }
+            }
+            Overlay::KeyMapper(KeyStep::Apps { code, index }) => {
+                let code = *code;
+                if action == Action::Back {
+                    // Back to the actions, on "Open app".
+                    let index = key_choices(ctx.prefs.key_map.contains_key(&code))
+                        .iter()
+                        .position(|&k| k == KeyChoice::App)
+                        .unwrap_or(0);
+                    self.overlays.pop();
+                    self.overlays
+                        .push(Overlay::KeyMapper(KeyStep::Actions { code, index }));
+                    return vec![];
+                }
+                if vertical(index) || !is_ok {
+                    return vec![];
+                }
+                let Some(app) = key_mapper_apps(ctx).get(*index).copied() else {
+                    return vec![];
+                };
+                let new = key_mapper::Action::App(app.entry.id.clone());
+                self.overlays.pop();
+                if ctx.prefs.key_map.get(&code) == Some(&new) {
+                    vec![]
+                } else {
+                    vec![Effect::SaveKeyMapping(code, Some(new))]
                 }
             }
             Overlay::ApkList { index } => {
@@ -4015,6 +4509,9 @@ impl Shell {
     /// Is `id` installed, counting installs that finished before the
     /// system list caught up (and removals that did)?
     pub fn store_installed(&self, ctx: &ShellContext, id: &str) -> bool {
+        if let Some(app) = CatosApp::from_storefront_id(id) {
+            return app == CatosApp::Catfyn || catos_entry(app, ctx).is_some();
+        }
         installed_per_log(&self.store_log, ctx, id)
     }
 

@@ -11,7 +11,8 @@
 //! |-----------------|------------------------------------------------------|
 //! | Foundations     | `error`, `process` (timeouts, no shell), `env`       |
 //! | UI support      | `prefs` (accent, first run), `fonts` (TTC faces)     |
-//! | Remote input    | `input` (keys → actions, long press), `osk`          |
+//! | Remote input    | `input` (keys → actions, long press), `osk`,         |
+//! |                 | `key_mapper` (spare keys → actions, labwc block)     |
 //! | Escape gesture  | `gesture` (repeat/hold Back), `evdev` (devices)      |
 //! | Shell UX        | `shell` (navigation state machine), `settings`       |
 //! | Installer UX    | `installer` (wizard state machine), `timezone`,      |
@@ -35,6 +36,7 @@ pub mod fonts;
 pub mod process;
 
 pub mod input;
+pub mod key_mapper;
 pub mod osk;
 
 pub mod cursor;
@@ -58,11 +60,13 @@ pub mod apps;
 pub mod lifecycle;
 
 pub mod android;
+pub mod catos_apps;
 pub mod cattube;
 pub mod debug;
 pub mod desktop;
 pub mod files;
 pub mod fin;
+pub mod first_party;
 pub mod flatpak;
 pub mod icon_theme;
 pub mod jellyfin;
