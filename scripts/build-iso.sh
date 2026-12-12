@@ -134,6 +134,7 @@ curl
 ddcutil
 i2c-tools
 ddclient
+brightnessctl
 ddcui
 greetd
 greetd-agreety
